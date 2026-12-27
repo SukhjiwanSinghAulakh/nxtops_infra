@@ -1,0 +1,233 @@
+
+# Trigger pipeline on main branch
+trigger:
+- main
+
+# Select one Terraform folder when running pipeline
+parameters:
+- name: workingDirectory
+  displayName: 'Select Terraform Folder'
+  type: string
+  default: rg
+  values:
+  - rg
+  - Compute
+  - Security
+  - network_ip
+
+# Pipeline stages
+stages:
+
+# STAGE 1: Parallel Security Scanning
+- stage: Scan
+  displayName: 'Terraform Security Scan'
+
+  jobs:
+
+  # JOB 1: TFLint Scan on Windows
+  - job: TFLint
+    displayName: 'TFLint Scan'
+    pool:
+      vmImage: 'windows-latest'
+
+    steps:
+
+    # Checkout source code
+    - checkout: self
+
+    # Install TFLint
+    - task: PowerShell@2
+      displayName: 'Install TFLint'
+      inputs:
+        targetType: inline
+        script: |
+          choco install tflint -y --no-progress
+
+    # Run TFLint and save scan output
+    - task: PowerShell@2
+      displayName: 'Run TFLint Scan'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          New-Item -ItemType Directory -Force -Path "$(Build.ArtifactStagingDirectory)\logs"
+
+          tflint --init 2>&1 | Tee-Object "$(Build.ArtifactStagingDirectory)\logs\tflint-init.log"
+
+          tflint --recursive --format compact 2>&1 | Tee-Object "$(Build.ArtifactStagingDirectory)\logs\tflint.log"
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+    # Publish TFLint log
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish TFLint Logs'
+      condition: always()
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)\logs'
+        artifact: 'TFLint-Logs'
+
+
+  # JOB 2: tfsec Scan on Ubuntu
+  - job: Tfsec
+    displayName: 'tfsec Security Scan'
+    pool:
+      vmImage: 'ubuntu-latest'
+
+    steps:
+
+    # Checkout source code
+    - checkout: self
+
+    # Install tfsec
+    - script: |
+        curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+      displayName: 'Install tfsec'
+
+    # Run tfsec and save scan output
+    - script: |
+        mkdir -p "$(Build.ArtifactStagingDirectory)/logs"
+
+        set -o pipefail
+
+        tfsec . 2>&1 | tee "$(Build.ArtifactStagingDirectory)/logs/tfsec.log"
+      displayName: 'Run tfsec Scan'
+      workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+
+    # Publish tfsec log
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish tfsec Logs'
+      condition: always()
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/logs'
+        artifact: 'tfsec-Logs'
+
+
+# STAGE 2: Terraform Init, Format and Plan
+- stage: Plan
+  displayName: 'Terraform Init, Format and Plan'
+  dependsOn: Scan
+  condition: succeeded()
+
+  jobs:
+  - job: TerraformPlan
+    displayName: 'Terraform Plan'
+    pool:
+      vmImage: 'windows-latest'
+
+    steps:
+
+    # Checkout source code
+    - checkout: self
+
+    # Initialize Terraform
+    - task: PowerShell@2
+      displayName: 'Terraform Init'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          terraform init -input=false
+
+    # Check Terraform formatting
+    - task: PowerShell@2
+      displayName: 'Terraform Format'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          terraform fmt -recursive -check
+
+    # Validate Terraform configuration
+    - task: PowerShell@2
+      displayName: 'Terraform Validate'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          terraform validate
+
+    # Generate Terraform Plan
+    - task: PowerShell@2
+      displayName: 'Terraform Plan'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          New-Item -ItemType Directory -Force -Path "$(Build.ArtifactStagingDirectory)\plans"
+
+          terraform plan -input=false -out="$(Build.ArtifactStagingDirectory)\plans\terraform.tfplan"
+
+    # Publish Terraform Plan
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Terraform Plan'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)\plans'
+        artifact: 'Terraform-Plan'
+
+
+# STAGE 3: Manual Approval
+- stage: Approval
+  displayName: 'Manual Approval'
+  dependsOn: Plan
+  condition: succeeded()
+
+  jobs:
+  - job: ManualReview
+    displayName: 'Review Terraform Plan'
+    pool: server
+
+    steps:
+
+    # Wait for manual approval before deployment
+    - task: ManualValidation@1
+      timeoutInMinutes: 1440
+      inputs:
+        notifyUsers: 'sukh@gmail.com'
+        approvers: 'sukhjiwansingh@gmail.com'
+        instructions: |
+          Review TFLint and tfsec scan logs.
+          Review Terraform Plan artifact.
+          Approve deployment only after successful review.
+        onTimeout: reject
+
+
+# STAGE 4: Terraform Apply
+- stage: Apply
+  displayName: 'Terraform Apply'
+  dependsOn: Approval
+  condition: succeeded()
+
+  jobs:
+  - job: TerraformApply
+    displayName: 'Deploy Infrastructure'
+    pool:
+      vmImage: 'windows-latest'
+
+    steps:
+
+    # Checkout source code
+    - checkout: self
+
+    # Download approved Terraform Plan
+    - download: current
+      artifact: 'Terraform-Plan'
+
+    # Initialize Terraform
+    - task: PowerShell@2
+      displayName: 'Terraform Init'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          terraform init -input=false
+
+    # Apply the same saved Terraform Plan
+    - task: PowerShell@2
+      displayName: 'Terraform Apply'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          terraform apply -input=false -auto-approve "$(Pipeline.Workspace)\Terraform-Plan\terraform.tfplan"
