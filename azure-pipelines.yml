@@ -18,7 +18,7 @@ parameters:
 # Pipeline stages
 stages:
 
-# STAGE 1: Parallel Security Scanning
+# STAGE 1: Sequential Security Scanning
 - stage: Scan
   displayName: 'Terraform Security Scan'
 
@@ -53,6 +53,10 @@ stages:
 
           tflint --init 2>&1 | Tee-Object "$(Build.ArtifactStagingDirectory)\logs\tflint-init.log"
 
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
           tflint --recursive --format compact 2>&1 | Tee-Object "$(Build.ArtifactStagingDirectory)\logs\tflint.log"
 
           if ($LASTEXITCODE -ne 0) {
@@ -68,11 +72,12 @@ stages:
         artifact: 'TFLint-Logs'
 
 
-  # JOB 2: tfsec Scan on Ubuntu
+  # JOB 2: tfsec Scan on Windows
   - job: Tfsec
     displayName: 'tfsec Security Scan'
-    pool:
-      vmImage: 'ubuntu-latest'
+    dependsOn: TFLint
+    condition: succeeded()
+    pool: 'sukh'
 
     steps:
 
@@ -80,26 +85,34 @@ stages:
     - checkout: self
 
     # Install tfsec
-    - script: |
-        curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+    - task: PowerShell@2
       displayName: 'Install tfsec'
+      inputs:
+        targetType: inline
+        script: |
+          choco install tfsec -y --no-progress
 
     # Run tfsec and save scan output
-    - script: |
-        mkdir -p "$(Build.ArtifactStagingDirectory)/logs"
-
-        set -o pipefail
-
-        tfsec . 2>&1 | tee "$(Build.ArtifactStagingDirectory)/logs/tfsec.log"
+    - task: PowerShell@2
       displayName: 'Run tfsec Scan'
-      workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+      inputs:
+        targetType: inline
+        workingDirectory: '$(Build.SourcesDirectory)/nxtops_infra/dev/${{ parameters.workingDirectory }}'
+        script: |
+          New-Item -ItemType Directory -Force -Path "$(Build.ArtifactStagingDirectory)\logs"
+
+          tfsec . 2>&1 | Tee-Object "$(Build.ArtifactStagingDirectory)\logs\tfsec.log"
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
     # Publish tfsec log
     - task: PublishPipelineArtifact@1
       displayName: 'Publish tfsec Logs'
       condition: always()
       inputs:
-        targetPath: '$(Build.ArtifactStagingDirectory)/logs'
+        targetPath: '$(Build.ArtifactStagingDirectory)\logs'
         artifact: 'tfsec-Logs'
 
 
@@ -112,8 +125,7 @@ stages:
   jobs:
   - job: TerraformPlan
     displayName: 'Terraform Plan'
-    pool:
-      vmImage: 'windows-latest'
+    pool: 'sukh'
 
     steps:
 
@@ -201,8 +213,7 @@ stages:
   jobs:
   - job: TerraformApply
     displayName: 'Deploy Infrastructure'
-    pool:
-      vmImage: 'windows-latest'
+    pool: 'sukh'
 
     steps:
 
