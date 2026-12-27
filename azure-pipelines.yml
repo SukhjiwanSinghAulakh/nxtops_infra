@@ -40,7 +40,10 @@ stages:
         targetType: inline
         workingDirectory: '$(Build.SourcesDirectory)/dev/${{ parameters.workingDirectory }}'
         script: |
-          terraform fmt -recursive -check
+          terraform fmt -recursive
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
 
 # STAGE 2: Security Scan
 - stage: Scan
