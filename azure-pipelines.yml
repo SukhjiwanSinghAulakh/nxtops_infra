@@ -27,8 +27,7 @@ stages:
   # JOB 1: TFLint Scan on Windows
   - job: TFLint
     displayName: 'TFLint Scan'
-    pool:
-      vmImage: 'windows-latest'
+    pool: 'sukh'
 
     steps:
 
